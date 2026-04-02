@@ -15,6 +15,7 @@ standard-version: v1.0
 | Сервис | Назначение | Технологии | Документ |
 |--------|-----------|-----------|---------|
 | example | Демонстрационный сервис формата документации | Node.js, PostgreSQL | [example.md](example.md) |
+| pomodoro-timer | Standalone SPA — помодоро таймер | React 18, TypeScript 5, Tailwind CSS 4, Zustand 4 | [pomodoro-timer.md](pomodoro-timer.md) |
 
 ## Системные документы
 

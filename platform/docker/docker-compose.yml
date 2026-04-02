@@ -58,6 +58,27 @@ services:
       - app-network
 
   # === Application services ===
+
+  pomodoro-timer:
+    build:
+      context: ../../src/pomodoro-timer
+      dockerfile: ../../src/pomodoro-timer/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "5173:5173"
+    volumes:
+      - ../../src/pomodoro-timer:/app
+      - /app/node_modules
+    env_file:
+      - .env
+    # healthcheck:
+    #   test: ["CMD", "curl", "-f", "http://localhost:5173"]
+    #   interval: 10s
+    #   timeout: 5s
+    #   retries: 3
+    networks:
+      - app-network
+
   # Раскомментировать при создании сервиса через analysis chain.
   # Каждый сервис требует Dockerfile: platform/docker/Dockerfile.{svc}
 

@@ -4,155 +4,128 @@ standard: specs/.instructions/docs/overview/standard-overview.md
 standard-version: v1.1
 ---
 
-> **Это визуализация.** Содержание ниже (MyApp, 4 сервиса) — пример из стандарта, демонстрирующий как будет выглядеть overview.md в реальном проекте. При старте реального проекта заменить на актуальные данные.
-
 # Архитектура системы
 
 ## Назначение системы
 
-MyApp — платформа управления задачами для команд. Пользователи создают задачи,
-назначают исполнителей, отслеживают прогресс. Система поддерживает real-time
-уведомления через WebSocket, ролевой доступ (admin/manager/member) и
-административную панель для управления пользователями и ролями.
+Pomodoro Timer — standalone веб-приложение для личного управления временем по технике Pomodoro. Пользователь запускает таймер обратного отсчёта с автоматическим чередованием рабочих интервалов (25 мин) и перерывов (короткий 5 мин, длинный 15 мин после 4 помодоро). Приложение работает без бэкенда: все данные хранятся в localStorage браузера, сетевых запросов нет. Поддерживаются звуковые и браузерные уведомления при завершении интервала, восстановление состояния после перезагрузки страницы.
 
 ## Карта сервисов
 
-Система разделена на 4 сервиса по принципу бизнес-домена. auth — центральный сервис, от которого зависят все остальные (JWT-авторизация). task — основная бизнес-логика. notification — вспомогательный сервис, подписанный на события остальных. admin — надстройка над auth с дополнительной проверкой ролей.
+Система состоит из одного сервиса — `pomodoro-timer`. Сервис реализует полный жизненный цикл помодоро-таймера в браузере: управление состоянием через Zustand persist, Date-based расчёт времени, интеграция с browser APIs (localStorage, Notification API, Page Visibility API).
 
 | Сервис | Зона ответственности | Критичность | Владеет данными | Ключевые API |
 |--------|---------------------|-------------|----------------|-------------|
-| admin | Админ-панель, управление ролями, аудит-лог | critical-low | audit_log | GET /admin/users, PATCH /admin/users/{id}/role |
-| auth | Регистрация, логин, JWT, роли | critical-high | users, roles, sessions | POST /auth/register, POST /auth/login, POST /auth/validate |
-| notification | Push-уведомления, WebSocket, история | critical-medium | notifications, ws:connections | GET /notifications, WS /ws/notifications |
-| task | Задачи, проекты, назначения, статусы | critical-high | tasks, projects, assignments | CRUD /tasks, CRUD /projects |
+| pomodoro-timer | Помодоро-таймер: отсчёт, чередование интервалов, уведомления, настройки | critical-low | localStorage: pomodoro-timer-store | — (SPA, нет HTTP API) |
 
 ```mermaid
 graph TD
     subgraph "Core"
-        AUTH["auth"]
-        TASK["task"]
+        PT["pomodoro-timer"]
     end
-    subgraph "Support"
-        NOTIF["notification"]
-        ADMIN["admin"]
+    subgraph "Browser Storage"
+        LS[("localStorage")]
+    end
+    subgraph "Browser APIs"
+        NOTIF["Notification API"]
+        VIS["Page Visibility API"]
     end
 
-    TASK -->|"REST: валидация JWT"| AUTH
-    NOTIF -->|"REST: валидация JWT"| AUTH
-    ADMIN -->|"REST: валидация JWT, управление ролями"| AUTH
-    TASK -->|"AMQP: TaskCreated, TaskAssigned"| NOTIF
-    AUTH -->|"AMQP: UserRegistered, PasswordChanged"| NOTIF
-    ADMIN -->|"AMQP: AdminAction"| NOTIF
+    PT -->|"read/write: состояние и настройки"| LS
+    PT -->|"requestPermission / показ уведомления"| NOTIF
+    PT -->|"visibilitychange: пересчёт delta"| VIS
 ```
 
 ## Связи между сервисами
 
-В системе два паттерна коммуникации. **Синхронный REST** используется для request-reply: все сервисы валидируют JWT через auth при каждом входящем запросе. **Асинхронный AMQP** используется для событий: auth, task и admin публикуют доменные события в единый exchange `system.events`, notification подписан на все события и создаёт уведомления. auth — центральная зависимость: без него ни один сервис не обработает входящий запрос. Прямых sync-вызовов между task и notification нет — только через события.
+Система содержит один сервис без межсервисного взаимодействия. `pomodoro-timer` — standalone SPA, все вычисления выполняются в браузере пользователя. Внешние зависимости ограничены browser-native APIs: localStorage (персистентность состояния через Zustand persist middleware), Notification API (браузерные уведомления при завершении интервала), Page Visibility API (корректный пересчёт времени при скрытой вкладке). Сетевых запросов нет, бэкенда нет.
 
 | Источник | Приёмник | Протокол | Назначение | Паттерн |
 |----------|---------|----------|-----------|---------|
-| admin | auth | REST | Валидация JWT + управление ролями | sync, request-reply |
-| admin | notification | AMQP | Публикация событий AdminAction | async, pub-sub |
-| auth | notification | AMQP | Публикация событий UserRegistered, PasswordChanged | async, pub-sub |
-| notification | auth | REST | Валидация JWT при WS-подключении и REST | sync, request-reply |
-| task | auth | REST | Валидация JWT при каждом запросе | sync, request-reply |
-| task | notification | AMQP | Публикация событий TaskCreated, TaskAssigned | async, pub-sub |
+| pomodoro-timer | localStorage | Browser API | Персистентность состояния таймера и настроек | sync, read/write |
+| pomodoro-timer | Notification API | Browser API | Браузерные уведомления при завершении интервала | async, fire-and-forget |
+| pomodoro-timer | Page Visibility API | Browser API | Отслеживание видимости вкладки для пересчёта delta | sync, event-listener |
 
-При добавлении нового сервиса: он должен подключить shared/auth middleware для JWT-валидации и, если генерирует события, публиковать их в `system.events` (см. [conventions.md](conventions.md#sharedevents--схемы-событий-amqp)). Если сервис потребляет события — подписаться на `system.events` и обработать нужные типы.
+При добавлении нового сервиса: если он взаимодействует с `pomodoro-timer` — добавить строку в таблицу связей и обновить mermaid-схему. Если сервис вводит бэкенд — это CONFLICT (противоречит архитектурному решению "без бэкенда").
 
 ## Сквозные потоки
 
-Ниже описаны ключевые сценарии, покрывающие оба паттерна коммуникации (REST и AMQP) и затрагивающие 3+ сервиса. Отобраны happy-path для основных бизнес-функций: регистрация, создание задачи, административное действие.
+Ниже описаны ключевые сценарии жизненного цикла таймера. Отобраны потоки, покрывающие основные бизнес-функции: старт с первым взаимодействием пользователя, завершение интервала с переходом фаз, восстановление состояния при перезагрузке. Участники — пользователь и `pomodoro-timer` (включая browser APIs).
 
-### Регистрация пользователя и welcome-уведомление
+### Старт таймера (первое взаимодействие)
 
-**Участники:** frontend, auth, notification
-
-```
-1. frontend -> auth: POST /auth/register (REST)
-   Тело: { email, password, name }
-2. auth: создаёт пользователя в users, генерирует JWT
-3. auth -> frontend: 201 Created { user, token } (REST)
-4. auth -> AMQP: публикует UserRegistered { user_id, email, name }
-5. notification: получает UserRegistered из system.events
-6. notification: создаёт welcome-уведомление в PostgreSQL
-7. notification -> frontend: push через WebSocket (если подключён)
-```
-
-**Ключевые контракты:**
-- Шаг 1: см. [auth.md#post-apiv1authregister](../auth.md#post-apiv1authregister)
-- Шаг 5: см. [notification.md#event-systemevents-subscriber](../notification.md#event-systemevents-subscriber)
-
-### Создание задачи с уведомлением назначенному
-
-**Участники:** frontend, auth, task, notification
+**Участники:** пользователь, pomodoro-timer
 
 ```
-1. frontend -> task: POST /tasks (REST, Bearer JWT)
-2. task -> auth: POST /auth/validate (REST, внутренний вызов)
-3. auth -> task: 200 { valid: true, user_id, role }
-4. task: создаёт задачу в tasks, назначение в assignments
-5. task -> frontend: 201 Created { task } (REST)
-6. task -> AMQP: публикует TaskCreated { task_id, creator_id }
-7. task -> AMQP: публикует TaskAssigned { task_id, assignee_id }
-8. notification: получает TaskAssigned из system.events
-9. notification: создаёт уведомление для assignee в PostgreSQL
-10. notification -> assignee frontend: push через WebSocket
+1. пользователь -> pomodoro-timer: нажатие кнопки "Старт" (UI-событие)
+2. pomodoro-timer: если !hasInteracted — запросить разрешение Notification API, установить hasInteracted = true
+3. pomodoro-timer -> Notification API: Notification.requestPermission() (Browser API)
+4. pomodoro-timer: записать startedAt = Date.now(), isRunning = true
+5. pomodoro-timer -> localStorage: persist-запись состояния через Zustand (Browser API)
+6. pomodoro-timer: запустить setInterval(1000), вычислять timeRemaining = Math.ceil((endTime - Date.now()) / 1000)
+7. pomodoro-timer: обновлять document.title = "MM:SS — Pomodoro" при каждом тике
 ```
 
 **Ключевые контракты:**
-- Шаг 1: см. [task.md#post-apiv1tasks](../task.md#post-apiv1tasks)
-- Шаг 2: см. [auth.md#post-apiv1authvalidate](../auth.md#post-apiv1authvalidate)
-- Шаг 8: см. [notification.md#event-systemevents-subscriber](../notification.md#event-systemevents-subscriber)
+- Шаг 2–3: см. [pomodoro-timer.md#usenotifications](../pomodoro-timer.md#usenotifications)
+- Шаг 5: см. [pomodoro-timer.md#timerstore](../pomodoro-timer.md#timerstore)
 
-### Административное изменение роли
+### Завершение интервала и переход фазы
 
-**Участники:** admin frontend, auth, admin, notification
+**Участники:** pomodoro-timer, пользователь
 
 ```
-1. admin frontend -> admin: PATCH /admin/users/{id}/role (REST, Bearer JWT)
-2. admin -> auth: POST /auth/validate (REST)
-3. auth -> admin: 200 { valid: true, user_id, role: "admin" }
-4. admin: проверяет role == "admin"
-5. admin -> auth: PATCH /auth/users/{id}/role (REST, внутренний)
-6. auth: обновляет роль в users
-7. admin: записывает audit_log
-8. admin -> AMQP: публикует AdminAction { action: "role_changed", target_user_id }
-9. notification: создаёт admin-уведомление для target user
-10. notification -> target user frontend: push через WebSocket
+1. pomodoro-timer: timeRemaining достигает 0 (тик setInterval)
+2. pomodoro-timer -> Notification API: показать browser notification (если permission === "granted") (Browser API)
+3. pomodoro-timer: воспроизвести HTML <audio> — только если hasInteracted === true
+4. pomodoro-timer: определить следующую фазу через phaseTransition(currentPhase, pomodoroCount)
+   — work → pomodoroCount += 1; если pomodoroCount === 4 → pomodoroCount = 0, фаза longBreak; иначе shortBreak
+   — shortBreak / longBreak → фаза work
+5. pomodoro-timer -> localStorage: persist-запись нового состояния (Browser API)
+6. если autoStart === true: запустить следующий интервал (→ Шаг 4 потока "Старт таймера")
+7. если autoStart === false: isRunning = false, ждать нажатия "Старт"
+8. pomodoro-timer -> пользователь: обновить UI (MM:SS, фаза, счётчик помодоро)
 ```
 
 **Ключевые контракты:**
-- Шаг 1: см. [admin.md#patch-apiv1adminusersid-role](../admin.md#patch-apiv1adminusersid-role)
-- Шаг 5: см. [auth.md#patch-apiv1authusersid-role](../auth.md#patch-apiv1authusersid-role)
-- Шаг 8: см. [notification.md#event-systemevents-subscriber](../notification.md#event-systemevents-subscriber)
+- Шаг 4: см. [pomodoro-timer.md#phasetransition](../pomodoro-timer.md#phasetransition)
+- Шаг 5: см. [pomodoro-timer.md#timerstore](../pomodoro-timer.md#timerstore)
+
+### Восстановление состояния при перезагрузке страницы
+
+**Участники:** пользователь, pomodoro-timer
+
+```
+1. пользователь: перезагружает страницу (F5 / закрыл и открыл вкладку)
+2. pomodoro-timer: монтирование — Zustand persist десериализует состояние из localStorage
+3. pomodoro-timer -> localStorage: чтение ключа pomodoro-timer-store (Browser API)
+4. pomodoro-timer: если данные валидны и isRunning === true и startedAt !== null:
+   elapsed = Math.floor((Date.now() - startedAt) / 1000)
+   timeRemaining = timeRemaining_from_store - elapsed
+5. если timeRemaining <= 0: выполнить завершение интервала (→ поток "Завершение интервала и переход фазы")
+6. если timeRemaining > 0: обновить startedAt = Date.now(), запустить setInterval
+7. если данные невалидны: применить значения по умолчанию (workDuration=25, shortBreakDuration=5, longBreakDuration=15, autoStart=false)
+8. pomodoro-timer -> пользователь: отрисовать восстановленное состояние
+```
+
+**Ключевые контракты:**
+- Шаг 2–3: см. [pomodoro-timer.md#timerstore](../pomodoro-timer.md#timerstore)
+- Шаг 7: см. [pomodoro-timer.md#validateDuration](../pomodoro-timer.md#validateduration)
 
 ## Контекстная карта доменов
 
-Каждый домен реализуется ровно одним сервисом (1:1). Identity — корневой домен, от которого зависят все остальные. Паттерн связи выбирается так: если сервис просто принимает чужую модель (user_id, JWT claims) — Conformist. Если нужна адаптация чужой модели (добавить проверку роли) — ACL. Если сервис публикует события для подписчиков — Published Language.
+Домен реализуется одним сервисом (1:1). Внешних зависимостей между доменами нет — система однодоменная. Сервис `pomodoro-timer` самодостаточен: агрегат `Timer` управляет жизненным циклом таймера, Value Object `TimerSettings` содержит настройки длительностей. Доменные события (`IntervalCompleted`, `IntervalSkipped`, `TimerReset`, `SettingsApplied`) обрабатываются внутри одного сервиса.
 
 | Домен | Реализует сервис | Агрегаты | Связь с другими доменами |
 |-------|-----------------|----------|------------------------|
-| Administration | admin | AuditLog | ACL: адаптирует Identity API (дополняет проверкой role == admin). Conformist: к Task Management для чтения статистики |
-| Identity | auth | User, Role, Session | Published Language: публикует UserRegistered, PasswordChanged |
-| Notifications | notification | Notification, WebSocketConnection | Conformist: конформен к Identity. Published Language: подписан на события всех доменов |
-| Task Management | task | Task, Project, Assignment | Conformist: конформен к Identity (принимает user_id без адаптации) |
+| Pomodoro Timer | pomodoro-timer | Timer, TimerSettings (Value Object) | Нет внешних зависимостей — standalone |
 
-**DDD-паттерны связей:**
-- **Conformist:** task, notification, admin конформны к auth — принимают user_id и JWT-модель без адаптации
-- **ACL:** admin оборачивает auth API дополнительной проверкой role == admin перед вызовом
-- **Published Language:** auth, task, admin публикуют стандартные события в system.events; notification подписывается
-- **Shared Kernel:** shared/auth/ — JWT middleware, используется task, notification, admin (владелец: auth)
+**Связи между доменами:**
 
-Если task начнёт использовать новое поле из JWT (например, `organization_id`) — это Conformist, task просто читает поле, ничего адаптировать не нужно. Но если admin добавит новую проверку прав (например, `can_manage_users`) — это ACL, нужно расширить слой адаптации в admin, а не менять auth.
+Домен единственный — межсерверные паттерны DDD (Conformist, ACL, Published Language, Shared Kernel) не применяются. Внутри домена агрегат `Timer` управляет переходами фаз через чистую функцию `phaseTransition` (без зависимости от React/Zustand) — изолированная бизнес-логика.
+
+Если в будущем появится второй сервис (например, бэкенд для статистики) — `pomodoro-timer` станет Published Language (публикует доменные события) или Conformist (принимает модель пользователя из auth без адаптации). Пока этих сценариев нет.
 
 ## Shared-код
 
-В shared/ выносится код, который используется 2+ сервисами и имеет одного владельца. Владелец отвечает за API пакета и обратную совместимость. Потребители используют пакет как есть, без модификаций. Полные интерфейсы (сигнатуры, параметры, примеры вызова) — в [conventions.md](conventions.md#shared-пакеты).
-
-| Пакет | Назначение | Владелец | Потребители |
-|-------|-----------|---------|-------------|
-| shared/auth | JWT middleware — валидация токена, извлечение user_id и role из claims | auth | task, notification, admin |
-| shared/events | Схемы событий AMQP — UserRegistered, TaskCreated и др. TypedDict-определения | auth (Identity-события), task (Task-события) | notification |
-
-Когда создавать новый shared-пакет: если два сервиса дублируют одинаковую логику (middleware, схемы данных, утилиты). Не выносить в shared: бизнес-логику конкретного домена, конфигурацию специфичную для одного сервиса.
+*Shared-пакеты будут добавлены при появлении переиспользуемого кода между сервисами.*
